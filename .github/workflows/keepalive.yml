@@ -1,0 +1,22 @@
+name: Keep the refresh schedule enabled
+
+on:
+  schedule:
+    # Wednesday 15:23 UTC, off the top of the hour. Weekly so one dropped
+    # monthly refresh cannot leave the schedule idle for 60 days.
+    - cron: "23 15 * * 3"
+
+jobs:
+  keepalive:
+    permissions:
+      actions: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-enable the scheduled workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --method PUT "repos/${{ github.repository }}/actions/workflows/refresh.yml/enable"
+          gh api --method PUT "repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable"
+          echo "Called the enable API for refresh.yml and keepalive.yml."

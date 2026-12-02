@@ -2,6 +2,7 @@ import io
 import json
 import sys
 import unittest
+import urllib.error
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -499,6 +500,221 @@ class FormatTests(unittest.TestCase):
         self.assertNotIn("stay Florida-only", text)
         self.assertNotIn("Florida and Georgia (pilot)", text)
         self.assertNotIn("https://78tacos.github.io/florida-churches/", text)
+
+
+class CensusBatchRetryTests(unittest.TestCase):
+    def _response(self, status, content_type, body):
+        class Response:
+            def __init__(self):
+                self.status = status
+                self.headers = {"Content-Type": content_type}
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        return Response()
+
+    def test_backoff_caps(self):
+        self.assertEqual(
+            [refresh.census_batch_backoff(index) for index in range(5)],
+            [5, 10, 20, 40, 60],
+        )
+
+    def test_non_csv_census_200_is_retried_then_parsed(self):
+        calls = []
+        sleeps = []
+        html = ("<html>" + ("x" * 400) + "UNIQUE-TAIL-MARKER").encode()
+        csv_body = (
+            b'"1","x","Match","Exact","x","-82.45,27.95","9","L","12","057","0","1"\n'
+        )
+
+        def fake_urlopen(request, timeout=60):
+            calls.append((request.full_url, timeout))
+            if len(calls) < 3:
+                return self._response(200, "text/html; charset=utf-8", html)
+            return self._response(200, "text/csv", csv_body)
+
+        original = refresh.urllib.request.urlopen
+        refresh.urllib.request.urlopen = fake_urlopen
+        stderr = io.StringIO()
+        church = _church()
+        try:
+            with redirect_stderr(stderr):
+                hits = refresh.geocode_addresses(
+                    [church],
+                    refresh.state_fips_for(["FL"]),
+                    sleep=sleeps.append,
+                )
+        finally:
+            refresh.urllib.request.urlopen = original
+        log = stderr.getvalue()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][0], refresh.CENSUS_BATCH_URL)
+        self.assertEqual(sleeps, [5, 10])
+        self.assertIn("HTTP 200", log)
+        self.assertIn("content-type=text/html; charset=utf-8", log)
+        self.assertIn("<html>", log)
+        self.assertNotIn("UNIQUE-TAIL-MARKER", log)
+        self.assertIn("attempt 1/5", log)
+        self.assertIn("attempt 2/5", log)
+        self.assertEqual(
+            hits[refresh.address_key(church)],
+            (27.95, -82.45, "Hillsborough"),
+        )
+
+    def test_persistent_non_csv_falls_through_to_fallbacks(self):
+        calls = []
+        sleeps = []
+
+        def fake_urlopen(request, timeout=60):
+            calls.append(request.full_url)
+            body = b'{"error":"temporarily unavailable"}'
+            return self._response(200, "application/json", body)
+
+        def nominatim(church, street):
+            return (27.1, -82.4, "Hillsborough")
+
+        def rejected(church, street):
+            raise AssertionError(street)
+
+        original_open = refresh.urllib.request.urlopen
+        original_chain = refresh.GEOCODER_CHAIN
+        refresh.urllib.request.urlopen = fake_urlopen
+        refresh.GEOCODER_CHAIN = (
+            ("census", lambda church, street: None, 0),
+            ("nominatim", nominatim, 0),
+            ("arcgis", rejected, 0),
+        )
+        stderr = io.StringIO()
+        church = _church()
+        try:
+            with redirect_stderr(stderr):
+                hits = refresh.geocode_addresses(
+                    [church],
+                    refresh.state_fips_for(["FL"]),
+                    sleep=sleeps.append,
+                )
+                self.assertEqual(hits, {})
+                self.assertEqual(len(calls), refresh.CENSUS_BATCH_ATTEMPTS)
+                self.assertEqual(sleeps, [5, 10, 20, 40])
+                placed = refresh.fallback_geocode(church, sleep=lambda _seconds: None)
+        finally:
+            refresh.urllib.request.urlopen = original_open
+            refresh.GEOCODER_CHAIN = original_chain
+        log = stderr.getvalue()
+        self.assertIn("HTTP 200", log)
+        self.assertIn("content-type=application/json", log)
+        self.assertIn("temporarily unavailable", log)
+        self.assertIn("fallback geocoders", log)
+        self.assertEqual(placed, (27.1, -82.4, "Hillsborough", "nominatim", False))
+        saved = refresh.make_record(church, 27.5, -82.2, False, "Hillsborough")
+        [kept] = refresh.resolve_locations([church], [saved], {}, {"33602": (27.9, -82.3)})
+        self.assertFalse(kept["approx"])
+        self.assertEqual(kept["lat"], 27.5)
+        [centroid] = refresh.resolve_locations([church], [], {}, {"33602": (27.9, -82.3)})
+        self.assertTrue(centroid["approx"])
+        self.assertEqual((centroid["lat"], centroid["lng"]), (27.9, -82.3))
+
+    def test_census_transport_error_does_not_escape_geocode_addresses(self):
+        sleeps = []
+
+        def fake_urlopen(request, timeout=60):
+            raise urllib.error.URLError("census down")
+
+        original_open = refresh.urllib.request.urlopen
+        original_sleep = refresh.time.sleep
+        refresh.urllib.request.urlopen = fake_urlopen
+        refresh.time.sleep = lambda _seconds: None
+        church = _church()
+        try:
+            hits = refresh.geocode_addresses(
+                [church],
+                refresh.state_fips_for(["FL"]),
+                sleep=sleeps.append,
+            )
+        finally:
+            refresh.urllib.request.urlopen = original_open
+            refresh.time.sleep = original_sleep
+        self.assertEqual(hits, {})
+        self.assertEqual(sleeps, [])
+
+    def _two_states(self):
+        florida = _church()
+        georgia = _church(
+            name="Georgia Chapel",
+            state="GA",
+            address1="1 Peachtree St",
+            city="Atlanta",
+            zip="30303",
+        )
+        return [florida, georgia]
+
+    def test_exhausted_chunk_skips_later_census_batches(self):
+        calls = []
+        sleeps = []
+
+        def fake_urlopen(request, timeout=60):
+            calls.append(request.full_url)
+            return self._response(200, "text/html", b"<html>no batch</html>")
+
+        original = refresh.urllib.request.urlopen
+        refresh.urllib.request.urlopen = fake_urlopen
+        stderr = io.StringIO()
+        try:
+            with redirect_stderr(stderr):
+                hits = refresh.geocode_addresses(
+                    self._two_states(),
+                    refresh.state_fips_for(["FL", "GA"]),
+                    sleep=sleeps.append,
+                )
+        finally:
+            refresh.urllib.request.urlopen = original
+        self.assertEqual(hits, {})
+        self.assertEqual(len(calls), refresh.CENSUS_BATCH_ATTEMPTS)
+        self.assertEqual(sleeps, [5, 10, 20, 40, refresh.REQUEST_INTERVAL_SECONDS])
+        log = stderr.getvalue()
+        self.assertIn("after 5 attempts", log)
+        self.assertIn("Census batch skipped for 1 addresses (exhausted)", log)
+
+    def test_retry_budget_skips_the_rest_of_the_run(self):
+        calls = []
+        sleeps = []
+        clock = {"now": 0.0}
+
+        def fake_urlopen(request, timeout=60):
+            calls.append(request.full_url)
+            clock["now"] += refresh.CENSUS_BATCH_RETRY_BUDGET_SECONDS
+            return self._response(200, "text/html", b"<html>slow</html>")
+
+        original_open = refresh.urllib.request.urlopen
+        original_clock = refresh.time.monotonic
+        refresh.urllib.request.urlopen = fake_urlopen
+        refresh.time.monotonic = lambda: clock["now"]
+        stderr = io.StringIO()
+        try:
+            with redirect_stderr(stderr):
+                hits = refresh.geocode_addresses(
+                    self._two_states(),
+                    refresh.state_fips_for(["FL", "GA"]),
+                    sleep=sleeps.append,
+                )
+        finally:
+            refresh.urllib.request.urlopen = original_open
+            refresh.time.monotonic = original_clock
+        self.assertEqual(hits, {})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sleeps, [refresh.REQUEST_INTERVAL_SECONDS])
+        log = stderr.getvalue()
+        self.assertIn("retry budget reached", log)
+        self.assertIn("Census batch skipped for 1 addresses (budget)", log)
+        self.assertNotIn("after 5 attempts", log)
 
 
 class FallbackGeocodeTests(unittest.TestCase):

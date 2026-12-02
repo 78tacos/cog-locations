@@ -3,9 +3,12 @@
 
 Defaults to Florida. Pass one or more USPS state codes to download those
 states. The locator is paged. Pages are fetched about three seconds apart.
-Street addresses are geocoded with the US Census batch geocoder. A ZIP that
-does not match falls back to that ZIP's center point and is marked approximate.
-An address that is already in churches.json keeps its saved exact coordinates.
+Street addresses are geocoded with the US Census batch geocoder. A batch
+response that is not a Match/No_Match CSV is retried. If it still is not, those
+addresses are left for the fallback geocoders instead of failing the run. A ZIP
+that does not match falls back to that ZIP's center point and is marked
+approximate. An address that is already in churches.json keeps its saved exact
+coordinates.
 
 Addresses the batch geocoder misses (and saved approximate pins) go through a
 fallback chain: the address is cleaned (suite stripped, city spelling fixed,
@@ -48,6 +51,12 @@ ARCGIS_STREET_TYPES = frozenset(
     {"PointAddress", "StreetAddress", "StreetAddressExt", "Subaddress", "StreetInt"}
 )
 CENSUS_BATCH_URL = "https://geocoding.geo.census.gov/geocoder/geographies/addressbatch"
+CENSUS_BATCH_ATTEMPTS = 5
+CENSUS_BATCH_BACKOFF_SECONDS = 5
+CENSUS_BATCH_BACKOFF_CAP_SECONDS = 60
+CENSUS_BATCH_LOG_CHARS = 300
+# Stop retrying once this much time has gone into failed Census batch attempts.
+CENSUS_BATCH_RETRY_BUDGET_SECONDS = 15 * 60
 HELD_STATES_PATH = ROOT / "held-states.json"
 HELD_STATES: list[dict[str, int | str]] = []
 # The current Census vintage replaced Connecticut's eight counties with
@@ -753,7 +762,7 @@ def parse_census_batch(
     Columns, when a row matches, are: id, input address, status, match type,
     matched address, lon,lat, tiger line id, side, state FIPS, county FIPS.
     """
-    if "Match" not in text and "No_Match" not in text:
+    if not census_batch_is_csv(text):
         raise RuntimeError("Census geocoder returned an unexpected response")
     allowed = normalize_state_fips(state_fips)
     hits: dict[str, tuple[float, float, str]] = {}
@@ -840,12 +849,48 @@ def parse_geonames_zip(blob: bytes) -> dict[str, tuple[float, float]]:
     return parse_geonames(text)
 
 
-def request_bytes(
+def census_batch_is_csv(text: str) -> bool:
+    """True when a Census batch body looks like Match/No_Match rows."""
+    return "Match" in text or "No_Match" in text
+
+
+def census_batch_backoff(retry_index: int) -> int:
+    """Seconds to wait after a failed batch attempt. retry_index starts at 0."""
+    delay = CENSUS_BATCH_BACKOFF_SECONDS * (2**retry_index)
+    return min(delay, CENSUS_BATCH_BACKOFF_CAP_SECONDS)
+
+
+class CensusBatchBudget:
+    """Stop Census batch calls after one exhausted chunk or about 15 minutes of retries."""
+
+    def __init__(self, limit: float = CENSUS_BATCH_RETRY_BUDGET_SECONDS):
+        self.limit = limit
+        self.spent = 0.0
+        self.stopped = False
+        self.reason = ""
+
+    def open_for_batch(self) -> bool:
+        return not self.stopped and self.spent < self.limit
+
+    def charge(self, seconds: float) -> None:
+        if seconds > 0:
+            self.spent += seconds
+        if self.spent >= self.limit:
+            self.trip("budget")
+
+    def trip(self, reason: str) -> None:
+        self.stopped = True
+        if not self.reason:
+            self.reason = reason
+
+
+def _open_request(
     url: str,
     data: bytes | None = None,
     headers: dict[str, str] | None = None,
     timeout: int = 60,
-) -> bytes:
+) -> tuple[int, str, bytes]:
+    """GET or POST, retrying HTTP and network errors. Returns status, type, body."""
     extra = {"User-Agent": USER_AGENT}
     if headers:
         extra.update(headers)
@@ -854,7 +899,12 @@ def request_bytes(
         try:
             request = urllib.request.Request(url, data=data, headers=extra)
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                return response.read()
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = response.getcode()
+                status = int(status)
+                content_type = response.headers.get("Content-Type", "") or ""
+                return status, content_type, response.read()
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 raise
@@ -866,6 +916,16 @@ def request_bytes(
     if last_error is None:
         raise RuntimeError(f"Request failed for {url}")
     raise last_error
+
+
+def request_bytes(
+    url: str,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 60,
+) -> bytes:
+    _status, _content_type, body = _open_request(url, data=data, headers=headers, timeout=timeout)
+    return body
 
 
 def decode_html(raw: bytes) -> str:
@@ -981,13 +1041,65 @@ def _post_census(
             f"\r\n--{boundary}--\r\n".encode(),
         ]
     )
-    raw = request_bytes(
+    _post_census.last_status = "unknown"
+    _post_census.last_content_type = ""
+    status, content_type, raw = _open_request(
         CENSUS_BATCH_URL,
         data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         timeout=180,
     )
+    _post_census.last_status = status
+    _post_census.last_content_type = content_type
     return raw.decode("utf-8", "replace")
+
+
+def _census_batch_text(
+    churches: list[dict],
+    benchmark: str,
+    vintage: str,
+    sleep,
+    budget: CensusBatchBudget,
+) -> str | None:
+    """POST one batch, retrying a non-CSV body. None means this chunk was given up."""
+    for attempt in range(CENSUS_BATCH_ATTEMPTS):
+        if not budget.open_for_batch():
+            return None
+        started = time.monotonic()
+        try:
+            text = _post_census(churches, benchmark, vintage)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            budget.charge(time.monotonic() - started)
+            raise
+        elapsed = time.monotonic() - started
+        if census_batch_is_csv(text):
+            if attempt:
+                budget.charge(elapsed)
+            return text
+        budget.charge(elapsed)
+        status = getattr(_post_census, "last_status", "unknown")
+        content_type = getattr(_post_census, "last_content_type", "") or "unknown"
+        snippet = " ".join(text[:CENSUS_BATCH_LOG_CHARS].split())
+        print(
+            f"Census batch unexpected body (attempt {attempt + 1}/{CENSUS_BATCH_ATTEMPTS}) "
+            f"HTTP {status} content-type={content_type}: {snippet}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if not budget.open_for_batch():
+            budget.trip("budget")
+            return None
+        if attempt + 1 == CENSUS_BATCH_ATTEMPTS:
+            budget.trip("exhausted")
+            return None
+        delay = census_batch_backoff(attempt)
+        if budget.spent + delay >= budget.limit:
+            budget.trip("budget")
+            return None
+        sleep(delay)
+        budget.charge(delay)
+    budget.trip("exhausted")
+    return None
 
 
 def geocode_addresses(
@@ -1002,6 +1114,12 @@ def geocode_addresses(
     FL GA, a Florida address that Census places in Georgia is dropped, the
     same as an FL-only run. Churches are geocoded per state so the batch
     filter is never the union of every requested state.
+
+    A non-CSV batch body is retried. If one chunk uses up those retries, or
+    the retries have already taken about 15 minutes, later chunks skip the
+    Census batch. Missed chunks are left out of the hits. The caller then runs
+    fallback_geocode, and resolve_locations still applies saved pins and ZIP
+    centroids.
     """
     requested = normalize_state_fips(state_fips)
     unique: list[dict] = []
@@ -1018,6 +1136,7 @@ def geocode_addresses(
         if own:
             groups[own].append(church)
     hits: dict[tuple[str, str, str, str, str], tuple[float, float, str]] = {}
+    budget = CensusBatchBudget()
     chunk_size = 5000
     for group_index, (own, group) in enumerate(groups.items()):
         if group_index:
@@ -1026,8 +1145,42 @@ def geocode_addresses(
             if start:
                 sleep(REQUEST_INTERVAL_SECONDS)
             chunk = group[start : start + chunk_size]
+            if not budget.open_for_batch():
+                print(
+                    f"Census batch skipped for {len(chunk)} addresses ({budget.reason}); "
+                    "leaving them for the fallback geocoders",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
             benchmark, vintage = census_benchmark(own)
-            parsed = parse_census_batch(_post_census(chunk, benchmark, vintage), own)
+            try:
+                text = _census_batch_text(chunk, benchmark, vintage, sleep, budget)
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                print(
+                    f"Census batch request failed ({error}); "
+                    f"leaving {len(chunk)} addresses for the fallback geocoders",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if text is None:
+                if budget.reason == "budget":
+                    print(
+                        "Census batch retry budget reached; "
+                        f"leaving {len(chunk)} addresses for the fallback geocoders",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"Census batch still unexpected after {CENSUS_BATCH_ATTEMPTS} attempts; "
+                        f"leaving {len(chunk)} addresses for the fallback geocoders",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                continue
+            parsed = parse_census_batch(text, own)
             for index, church in enumerate(chunk, start=1):
                 hit = parsed.get(str(index))
                 if hit is not None:
