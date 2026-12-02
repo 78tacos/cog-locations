@@ -32,7 +32,7 @@ The download pauses between pages, so a full run takes a few minutes. Review the
 
 ## Monthly update
 
-`.github/workflows/refresh.yml` runs at 13:00 UTC on the 1st of each month. It can also be started by hand with **workflow_dispatch**. The workflow runs the script and commits to main only when the data changed.
+`.github/workflows/refresh.yml` runs at 12:17 UTC on the 1st of each month, with a backup at 18:41 UTC the same day. If the earlier run already succeeded in that UTC month, the backup skips the refresh. It can also be started by hand with **workflow_dispatch**. The workflow runs the script and commits to main only when the data changed.
 
 ## Tests
 
