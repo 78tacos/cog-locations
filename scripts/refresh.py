@@ -55,6 +55,8 @@ CENSUS_BATCH_ATTEMPTS = 5
 CENSUS_BATCH_BACKOFF_SECONDS = 5
 CENSUS_BATCH_BACKOFF_CAP_SECONDS = 60
 CENSUS_BATCH_LOG_CHARS = 300
+# Stop retrying once this much time has gone into failed Census batch attempts.
+CENSUS_BATCH_RETRY_BUDGET_SECONDS = 15 * 60
 HELD_STATES_PATH = ROOT / "held-states.json"
 HELD_STATES: list[dict[str, int | str]] = []
 # The current Census vintage replaced Connecticut's eight counties with
@@ -858,6 +860,30 @@ def census_batch_backoff(retry_index: int) -> int:
     return min(delay, CENSUS_BATCH_BACKOFF_CAP_SECONDS)
 
 
+class CensusBatchBudget:
+    """Stop Census batch calls after one exhausted chunk or about 15 minutes of retries."""
+
+    def __init__(self, limit: float = CENSUS_BATCH_RETRY_BUDGET_SECONDS):
+        self.limit = limit
+        self.spent = 0.0
+        self.stopped = False
+        self.reason = ""
+
+    def open_for_batch(self) -> bool:
+        return not self.stopped and self.spent < self.limit
+
+    def charge(self, seconds: float) -> None:
+        if seconds > 0:
+            self.spent += seconds
+        if self.spent >= self.limit:
+            self.trip("budget")
+
+    def trip(self, reason: str) -> None:
+        self.stopped = True
+        if not self.reason:
+            self.reason = reason
+
+
 def _open_request(
     url: str,
     data: bytes | None = None,
@@ -1033,12 +1059,24 @@ def _census_batch_text(
     benchmark: str,
     vintage: str,
     sleep,
+    budget: CensusBatchBudget,
 ) -> str | None:
-    """POST one batch, retrying a non-CSV body. None means the retries ran out."""
+    """POST one batch, retrying a non-CSV body. None means this chunk was given up."""
     for attempt in range(CENSUS_BATCH_ATTEMPTS):
-        text = _post_census(churches, benchmark, vintage)
+        if not budget.open_for_batch():
+            return None
+        started = time.monotonic()
+        try:
+            text = _post_census(churches, benchmark, vintage)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            budget.charge(time.monotonic() - started)
+            raise
+        elapsed = time.monotonic() - started
         if census_batch_is_csv(text):
+            if attempt:
+                budget.charge(elapsed)
             return text
+        budget.charge(elapsed)
         status = getattr(_post_census, "last_status", "unknown")
         content_type = getattr(_post_census, "last_content_type", "") or "unknown"
         snippet = " ".join(text[:CENSUS_BATCH_LOG_CHARS].split())
@@ -1048,9 +1086,19 @@ def _census_batch_text(
             file=sys.stderr,
             flush=True,
         )
-        if attempt + 1 == CENSUS_BATCH_ATTEMPTS:
+        if not budget.open_for_batch():
+            budget.trip("budget")
             return None
-        sleep(census_batch_backoff(attempt))
+        if attempt + 1 == CENSUS_BATCH_ATTEMPTS:
+            budget.trip("exhausted")
+            return None
+        delay = census_batch_backoff(attempt)
+        if budget.spent + delay >= budget.limit:
+            budget.trip("budget")
+            return None
+        sleep(delay)
+        budget.charge(delay)
+    budget.trip("exhausted")
     return None
 
 
@@ -1067,8 +1115,9 @@ def geocode_addresses(
     same as an FL-only run. Churches are geocoded per state so the batch
     filter is never the union of every requested state.
 
-    A non-CSV batch body is retried. If Census still does not return a batch
-    CSV, that chunk is left out of the hits. The caller then runs
+    A non-CSV batch body is retried. If one chunk uses up those retries, or
+    the retries have already taken about 15 minutes, later chunks skip the
+    Census batch. Missed chunks are left out of the hits. The caller then runs
     fallback_geocode, and resolve_locations still applies saved pins and ZIP
     centroids.
     """
@@ -1087,6 +1136,7 @@ def geocode_addresses(
         if own:
             groups[own].append(church)
     hits: dict[tuple[str, str, str, str, str], tuple[float, float, str]] = {}
+    budget = CensusBatchBudget()
     chunk_size = 5000
     for group_index, (own, group) in enumerate(groups.items()):
         if group_index:
@@ -1095,9 +1145,17 @@ def geocode_addresses(
             if start:
                 sleep(REQUEST_INTERVAL_SECONDS)
             chunk = group[start : start + chunk_size]
+            if not budget.open_for_batch():
+                print(
+                    f"Census batch skipped for {len(chunk)} addresses ({budget.reason}); "
+                    "leaving them for the fallback geocoders",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
             benchmark, vintage = census_benchmark(own)
             try:
-                text = _census_batch_text(chunk, benchmark, vintage, sleep)
+                text = _census_batch_text(chunk, benchmark, vintage, sleep, budget)
             except (urllib.error.URLError, TimeoutError, OSError) as error:
                 print(
                     f"Census batch request failed ({error}); "
@@ -1107,12 +1165,20 @@ def geocode_addresses(
                 )
                 continue
             if text is None:
-                print(
-                    f"Census batch still unexpected after {CENSUS_BATCH_ATTEMPTS} attempts; "
-                    f"leaving {len(chunk)} addresses for the fallback geocoders",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                if budget.reason == "budget":
+                    print(
+                        "Census batch retry budget reached; "
+                        f"leaving {len(chunk)} addresses for the fallback geocoders",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"Census batch still unexpected after {CENSUS_BATCH_ATTEMPTS} attempts; "
+                        f"leaving {len(chunk)} addresses for the fallback geocoders",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 continue
             parsed = parse_census_batch(text, own)
             for index, church in enumerate(chunk, start=1):

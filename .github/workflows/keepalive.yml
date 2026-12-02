@@ -6,11 +6,10 @@ on:
     # monthly refresh cannot leave the schedule idle for 60 days.
     - cron: "23 15 * * 3"
 
-permissions:
-  actions: write
-
 jobs:
   keepalive:
+    permissions:
+      actions: write
     runs-on: ubuntu-latest
     steps:
       - name: Re-enable the scheduled workflows

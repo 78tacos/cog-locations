@@ -645,6 +645,77 @@ class CensusBatchRetryTests(unittest.TestCase):
         self.assertEqual(hits, {})
         self.assertEqual(sleeps, [])
 
+    def _two_states(self):
+        florida = _church()
+        georgia = _church(
+            name="Georgia Chapel",
+            state="GA",
+            address1="1 Peachtree St",
+            city="Atlanta",
+            zip="30303",
+        )
+        return [florida, georgia]
+
+    def test_exhausted_chunk_skips_later_census_batches(self):
+        calls = []
+        sleeps = []
+
+        def fake_urlopen(request, timeout=60):
+            calls.append(request.full_url)
+            return self._response(200, "text/html", b"<html>no batch</html>")
+
+        original = refresh.urllib.request.urlopen
+        refresh.urllib.request.urlopen = fake_urlopen
+        stderr = io.StringIO()
+        try:
+            with redirect_stderr(stderr):
+                hits = refresh.geocode_addresses(
+                    self._two_states(),
+                    refresh.state_fips_for(["FL", "GA"]),
+                    sleep=sleeps.append,
+                )
+        finally:
+            refresh.urllib.request.urlopen = original
+        self.assertEqual(hits, {})
+        self.assertEqual(len(calls), refresh.CENSUS_BATCH_ATTEMPTS)
+        self.assertEqual(sleeps, [5, 10, 20, 40, refresh.REQUEST_INTERVAL_SECONDS])
+        log = stderr.getvalue()
+        self.assertIn("after 5 attempts", log)
+        self.assertIn("Census batch skipped for 1 addresses (exhausted)", log)
+
+    def test_retry_budget_skips_the_rest_of_the_run(self):
+        calls = []
+        sleeps = []
+        clock = {"now": 0.0}
+
+        def fake_urlopen(request, timeout=60):
+            calls.append(request.full_url)
+            clock["now"] += refresh.CENSUS_BATCH_RETRY_BUDGET_SECONDS
+            return self._response(200, "text/html", b"<html>slow</html>")
+
+        original_open = refresh.urllib.request.urlopen
+        original_clock = refresh.time.monotonic
+        refresh.urllib.request.urlopen = fake_urlopen
+        refresh.time.monotonic = lambda: clock["now"]
+        stderr = io.StringIO()
+        try:
+            with redirect_stderr(stderr):
+                hits = refresh.geocode_addresses(
+                    self._two_states(),
+                    refresh.state_fips_for(["FL", "GA"]),
+                    sleep=sleeps.append,
+                )
+        finally:
+            refresh.urllib.request.urlopen = original_open
+            refresh.time.monotonic = original_clock
+        self.assertEqual(hits, {})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sleeps, [refresh.REQUEST_INTERVAL_SECONDS])
+        log = stderr.getvalue()
+        self.assertIn("retry budget reached", log)
+        self.assertIn("Census batch skipped for 1 addresses (budget)", log)
+        self.assertNotIn("after 5 attempts", log)
+
 
 class FallbackGeocodeTests(unittest.TestCase):
     def _chain(self, census=None, nominatim=None, arcgis=None):

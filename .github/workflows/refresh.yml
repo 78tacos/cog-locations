@@ -8,13 +8,12 @@ on:
     - cron: "41 18 1 * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  issues: write
-  actions: read
-
 jobs:
   refresh:
+    permissions:
+      contents: write
+      issues: write
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
