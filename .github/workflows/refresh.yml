@@ -4,21 +4,17 @@ on:
   schedule:
     # Off the top of the hour. GitHub drops 1st-of-month runs when that slot is busy.
     - cron: "17 12 1 * *"
-    # Same-day backup. The gate below skips this when the earlier run already succeeded.
+    # Same-day backup. The gate below skips this when an earlier refresh.yml run succeeded.
     - cron: "41 18 1 * *"
-    # Weekly enable call only. A missed 1st must not leave the schedule idle for 60 days.
-    - cron: "23 15 * * 3"
   workflow_dispatch:
 
 permissions:
   contents: write
   issues: write
-  # The keepalive job re-enables this workflow. write includes listing runs.
-  actions: write
+  actions: read
 
 jobs:
   refresh:
-    if: "${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '17 12 1 * *' || github.event.schedule == '41 18 1 * *' }}"
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -36,6 +32,8 @@ jobs:
           fi
           month=$(date -u +%Y-%m)
           err=$(mktemp)
+          # Only this workflow's runs count. keepalive.yml must stay separate:
+          # a successful enable call is not a finished directory refresh.
           if ! json=$(gh run list --workflow refresh.yml --status success --created ">=${month}-01" --limit 50 --json databaseId,createdAt,conclusion 2>"$err"); then
             echo "::warning::Could not list workflow runs; refreshing anyway."
             cat "$err"
@@ -156,6 +154,7 @@ jobs:
            steps.commit.outcome == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           cat > refresh-failed-body.md << EOF
@@ -170,18 +169,3 @@ jobs:
             gh issue create --title "Monthly refresh failed" --body-file refresh-failed-body.md
           fi
           rm -f refresh-failed-body.md
-
-  keepalive:
-    # Re-enable this workflow so GitHub's 60-day public-repo inactivity rule
-    # cannot turn the schedule off. No commit, and a failure here does not fail
-    # a refresh that already succeeded.
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - name: Re-enable the refresh workflow
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api --method PUT "repos/${{ github.repository }}/actions/workflows/refresh.yml/enable"
-          echo "Called the enable API for refresh.yml."
