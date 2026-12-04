@@ -1065,8 +1065,210 @@ class CensusStateFilterTests(unittest.TestCase):
         finally:
             refresh.request_bytes = original
         self.assertEqual(florida_hit, (27.95, -82.45, "Hillsborough"))
-        self.assertEqual(outside, (27.95, -82.45, ""))
+        self.assertIsNone(outside)
         self.assertEqual(georgia, (33.7, -84.3, "Fulton"))
+
+    def test_same_place_enforces_state_when_provided(self):
+        church = _church(city="Canton", state="IL", zip="44709")
+        self.assertTrue(refresh._same_place(church, "44709", "Canton", state="IL"))
+        self.assertTrue(refresh._same_place(church, "", "Canton", state="Illinois"))
+        self.assertFalse(refresh._same_place(church, "44709", "Canton", state="OH"))
+        self.assertFalse(refresh._same_place(church, "44709", "Canton", state=""))
+
+    def test_census_oneline_rejects_out_of_state_even_with_matching_city_and_zip(self):
+        church = _church(
+            name="IDD Evangelio Completo Canton",
+            address1="2140 Cleveland Avenue NW",
+            city="Canton",
+            state="IL",
+            zip="44709",
+        )
+        ohio_payload = json.dumps(
+            {
+                "result": {
+                    "addressMatches": [
+                        {
+                            "addressComponents": {"zip": "44709", "city": "Canton", "state": "OH"},
+                            "coordinates": {"x": -81.382582662683, "y": 40.821864554297},
+                            "geographies": {"Counties": [{"STATE": "39", "COUNTY": "151"}]},
+                        }
+                    ]
+                }
+            }
+        ).encode()
+        missing_state_payload = json.dumps(
+            {
+                "result": {
+                    "addressMatches": [
+                        {
+                            "addressComponents": {"zip": "44709", "city": "Canton"},
+                            "coordinates": {"x": -81.382582662683, "y": 40.821864554297},
+                            "geographies": {"Counties": []},
+                        }
+                    ]
+                }
+            }
+        ).encode()
+        original = refresh.request_bytes
+        try:
+            refresh.request_bytes = lambda url, **kwargs: ohio_payload
+            self.assertIsNone(refresh.census_oneline(church, church["address1"]))
+            refresh.request_bytes = lambda url, **kwargs: missing_state_payload
+            self.assertIsNone(refresh.census_oneline(church, church["address1"]))
+        finally:
+            refresh.request_bytes = original
+
+    def test_nominatim_rejects_out_of_state_and_accepts_own_state(self):
+        church = _church(address1="100 Main St", city="Springfield", state="IL", zip="62701")
+        out_of_state = json.dumps(
+            [
+                {
+                    "lat": "37.2090",
+                    "lon": "-93.2923",
+                    "address": {
+                        "house_number": "100",
+                        "city": "Springfield",
+                        "county": "Greene County",
+                        "state": "Missouri",
+                        "ISO3166-2-lvl4": "US-MO",
+                        "postcode": "65806",
+                    },
+                }
+            ]
+        ).encode()
+        missing_state = json.dumps(
+            [
+                {
+                    "lat": "39.7817",
+                    "lon": "-89.6501",
+                    "address": {
+                        "house_number": "100",
+                        "city": "Springfield",
+                        "county": "Sangamon County",
+                        "postcode": "62701",
+                    },
+                }
+            ]
+        ).encode()
+        in_state = json.dumps(
+            [
+                {
+                    "lat": "39.7817",
+                    "lon": "-89.6501",
+                    "address": {
+                        "house_number": "100",
+                        "city": "Springfield",
+                        "county": "Sangamon County",
+                        "state": "Illinois",
+                        "ISO3166-2-lvl4": "US-IL",
+                        "postcode": "62701",
+                    },
+                }
+            ]
+        ).encode()
+        original = refresh.request_bytes
+        try:
+            refresh.request_bytes = lambda url, **kwargs: out_of_state
+            self.assertIsNone(refresh.nominatim(church, church["address1"]))
+            refresh.request_bytes = lambda url, **kwargs: missing_state
+            self.assertIsNone(refresh.nominatim(church, church["address1"]))
+            refresh.request_bytes = lambda url, **kwargs: in_state
+            self.assertEqual(
+                refresh.nominatim(church, church["address1"]),
+                (39.7817, -89.6501, "Sangamon"),
+            )
+        finally:
+            refresh.request_bytes = original
+
+    def test_arcgis_requests_region_fields_and_rejects_out_of_state(self):
+        church = _church(address1="100 Main St", city="Cleveland", state="TN", zip="37311")
+        urls: list[str] = []
+        mixed_candidates = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "score": 100,
+                        "location": {"x": -81.6944, "y": 41.4993},
+                        "attributes": {
+                            "Addr_type": "PointAddress",
+                            "Postal": "44114",
+                            "City": "Cleveland",
+                            "Region": "Ohio",
+                            "RegionAbbr": "OH",
+                            "Subregion": "Cuyahoga County",
+                        },
+                    },
+                    {
+                        "score": 95,
+                        "location": {"x": -84.8766, "y": 35.1595},
+                        "attributes": {
+                            "Addr_type": "PointAddress",
+                            "Postal": "37311",
+                            "City": "Cleveland",
+                            "Region": "Tennessee",
+                            "RegionAbbr": "TN",
+                            "Subregion": "Bradley County",
+                        },
+                    },
+                ]
+            }
+        ).encode()
+        out_of_state_only = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "score": 100,
+                        "location": {"x": -81.6944, "y": 41.4993},
+                        "attributes": {
+                            "Addr_type": "PointAddress",
+                            "Postal": "37311",
+                            "City": "Cleveland",
+                            "Region": "Ohio",
+                            "RegionAbbr": "OH",
+                            "Subregion": "Cuyahoga County",
+                        },
+                    }
+                ]
+            }
+        ).encode()
+        missing_region = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "score": 100,
+                        "location": {"x": -84.8766, "y": 35.1595},
+                        "attributes": {
+                            "Addr_type": "PointAddress",
+                            "Postal": "37311",
+                            "City": "Cleveland",
+                            "Subregion": "Bradley County",
+                        },
+                    }
+                ]
+            }
+        ).encode()
+
+        def fake(payload):
+            def inner(url, **kwargs):
+                urls.append(url)
+                return payload
+            return inner
+
+        original = refresh.request_bytes
+        try:
+            refresh.request_bytes = fake(mixed_candidates)
+            self.assertEqual(
+                refresh.arcgis(church, church["address1"]),
+                (35.1595, -84.8766, "Bradley"),
+            )
+            refresh.request_bytes = fake(out_of_state_only)
+            self.assertIsNone(refresh.arcgis(church, church["address1"]))
+            refresh.request_bytes = fake(missing_region)
+            self.assertIsNone(refresh.arcgis(church, church["address1"]))
+        finally:
+            refresh.request_bytes = original
+        self.assertIn("Region", urls[0])
+        self.assertIn("RegionAbbr", urls[0])
 
 
 class MultiStateCliTests(unittest.TestCase):

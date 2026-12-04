@@ -363,6 +363,16 @@ class SoutheastPageTests(unittest.TestCase):
             "Refresh Florida, Georgia, Alabama, South Carolina, North Carolina, Tennessee, Mississippi, Louisiana, Arkansas, Oklahoma, Texas, Virginia, West Virginia, Kentucky, Ohio, Indiana, Illinois, Michigan, Wisconsin, Minnesota, Iowa, Missouri, Pennsylvania, Maryland, Delaware, and New Jersey church directory",
             workflow,
         )
+        self.assertIn("python -m unittest discover -s tests -v", workflow)
+        self.assertLess(
+            workflow.index("Refresh church data"),
+            workflow.index("python -m unittest discover -s tests -v"),
+        )
+        self.assertLess(
+            workflow.index("python -m unittest discover -s tests -v"),
+            workflow.index("Commit to main when the data changed"),
+        )
+        self.assertIn("steps.test.outcome == 'failure'", workflow)
 
 
 class SoutheastDataTests(unittest.TestCase):
