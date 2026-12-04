@@ -487,7 +487,119 @@ def clean_city(city: str) -> str:
     return city_group_for(city)
 
 
-def _same_place(church: dict, zip_code: str, city: str) -> bool:
+_FIPS_TO_STATE = {fips: code for code, fips in US_STATE_FIPS.items()}
+_STATE_NAMES = {
+    "alabama": "AL",
+    "alaska": "AK",
+    "american samoa": "AS",
+    "arizona": "AZ",
+    "arkansas": "AR",
+    "california": "CA",
+    "colorado": "CO",
+    "connecticut": "CT",
+    "delaware": "DE",
+    "district of columbia": "DC",
+    "florida": "FL",
+    "georgia": "GA",
+    "guam": "GU",
+    "hawaii": "HI",
+    "idaho": "ID",
+    "illinois": "IL",
+    "indiana": "IN",
+    "iowa": "IA",
+    "kansas": "KS",
+    "kentucky": "KY",
+    "louisiana": "LA",
+    "maine": "ME",
+    "maryland": "MD",
+    "massachusetts": "MA",
+    "michigan": "MI",
+    "minnesota": "MN",
+    "mississippi": "MS",
+    "missouri": "MO",
+    "montana": "MT",
+    "nebraska": "NE",
+    "nevada": "NV",
+    "new hampshire": "NH",
+    "new jersey": "NJ",
+    "new mexico": "NM",
+    "new york": "NY",
+    "north carolina": "NC",
+    "north dakota": "ND",
+    "northern mariana islands": "MP",
+    "ohio": "OH",
+    "oklahoma": "OK",
+    "oregon": "OR",
+    "pennsylvania": "PA",
+    "puerto rico": "PR",
+    "rhode island": "RI",
+    "south carolina": "SC",
+    "south dakota": "SD",
+    "tennessee": "TN",
+    "texas": "TX",
+    "u.s. minor outlying islands": "UM",
+    "united states minor outlying islands": "UM",
+    "utah": "UT",
+    "vermont": "VT",
+    "virgin islands": "VI",
+    "u.s. virgin islands": "VI",
+    "virginia": "VA",
+    "washington": "WA",
+    "west virginia": "WV",
+    "wisconsin": "WI",
+    "wyoming": "WY",
+}
+
+
+def _state_fips_from_value(value: str) -> str:
+    """Resolve a USPS code, ISO 3166-2 code (US-FL), FIPS code, or state name to 2-digit FIPS."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    upper = text.upper()
+    if upper.startswith("US-") and len(upper) == 5:
+        upper = upper[3:]
+    if upper in US_STATE_FIPS:
+        return US_STATE_FIPS[upper]
+    if text.isdigit() and len(text) <= 2:
+        padded = text.zfill(2)
+        if padded in _FIPS_TO_STATE:
+            return padded
+    code = _STATE_NAMES.get(_norm(text))
+    if code:
+        return US_STATE_FIPS.get(code, "")
+    return ""
+
+
+def _same_state(church: dict, *values: str) -> bool:
+    """True when at least one non-empty state value is present and all match the church's state."""
+    allowed = allowed_fips_for_church(church)
+    seen = False
+    for raw in values:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        fips = _state_fips_from_value(text)
+        if not fips or fips not in allowed:
+            return False
+        seen = True
+    return seen
+
+
+def _valid_county_for_church(church: dict, raw_county: str) -> str:
+    """Keep a geocoder county name only when it belongs to the church's own state."""
+    county = _strip_county(raw_county)
+    if not county:
+        return ""
+    for fips in allowed_fips_for_church(church):
+        if county in COUNTY_FIPS_BY_STATE.get(fips, {}).values():
+            return county
+    return ""
+
+
+def _same_place(church: dict, zip_code: str, city: str, state: str | None = None) -> bool:
+    if state is not None and not _same_state(church, state):
+        return False
     if zip_code and zip_code[:5] == church.get("zip", "")[:5]:
         return True
     return bool(city) and _norm(city_group_for(city)) == _norm(clean_city(church.get("city", "")))
@@ -522,7 +634,8 @@ def _pick(points: list[tuple[float, float, str]]) -> tuple[float, float, str] | 
 
 def census_oneline(church: dict, street: str) -> tuple[float, float, str] | None:
     query = f"{street}, {clean_city(church['city'])}, {church['state']} {church['zip']}"
-    benchmark, vintage = census_benchmark(allowed_fips_for_church(church))
+    allowed = allowed_fips_for_church(church)
+    benchmark, vintage = census_benchmark(allowed)
     params = urllib.parse.urlencode(
         {
             "address": query,
@@ -535,15 +648,18 @@ def census_oneline(church: dict, street: str) -> tuple[float, float, str] | None
     points: list[tuple[float, float, str]] = []
     for match in data.get("result", {}).get("addressMatches", []):
         parts = match.get("addressComponents", {})
+        counties = match.get("geographies", {}).get("Counties", [])
+        county_state = counties[0].get("STATE", "") if counties else ""
+        if not _same_state(church, parts.get("state", ""), county_state):
+            continue
         if not _same_place(church, parts.get("zip", ""), parts.get("city", "")):
             continue
-        counties = match.get("geographies", {}).get("Counties", [])
         county = ""
         if counties:
             county = census_county_name(
-                counties[0].get("STATE", ""),
+                county_state,
                 counties[0].get("COUNTY", ""),
-                allowed_fips_for_church(church),
+                allowed,
             )
         coords = match["coordinates"]
         points.append((float(coords["y"]), float(coords["x"]), county))
@@ -569,10 +685,18 @@ def nominatim(church: dict, street: str) -> tuple[float, float, str] | None:
         address = item.get("address", {})
         if not address.get("house_number"):
             continue
+        if not _same_state(
+            church,
+            address.get("ISO3166-2-lvl4", ""),
+            address.get("state_code", ""),
+            address.get("state", ""),
+        ):
+            continue
         city = address.get("city") or address.get("town") or address.get("village") or address.get("hamlet") or ""
         if not _same_place(church, address.get("postcode", ""), city):
             continue
-        points.append((float(item["lat"]), float(item["lon"]), _strip_county(address.get("county", ""))))
+        county = _valid_county_for_church(church, address.get("county", ""))
+        points.append((float(item["lat"]), float(item["lon"]), county))
     return _pick(points)
 
 
@@ -584,7 +708,7 @@ def arcgis(church: dict, street: str) -> tuple[float, float, str] | None:
             "region": church["state"],
             "postal": church["zip"],
             "countryCode": "USA",
-            "outFields": "Addr_type,Postal,City,Subregion",
+            "outFields": "Addr_type,Postal,City,Region,RegionAbbr,Subregion",
             "forStorage": "false",
             "maxLocations": 3,
             "f": "json",
@@ -597,14 +721,17 @@ def arcgis(church: dict, street: str) -> tuple[float, float, str] | None:
         attrs = item.get("attributes", {})
         if attrs.get("Addr_type") not in ARCGIS_STREET_TYPES or item.get("score", 0) < 90:
             continue
+        if not _same_state(church, attrs.get("RegionAbbr", ""), attrs.get("Region", "")):
+            continue
+        if not _same_place(church, attrs.get("Postal", ""), attrs.get("City", "")):
+            continue
         if best is None:
             best = item.get("score", 0)
         if item.get("score", 0) < best - 3:
             continue
-        if not _same_place(church, attrs.get("Postal", ""), attrs.get("City", "")):
-            continue
         loc = item["location"]
-        points.append((float(loc["y"]), float(loc["x"]), _strip_county(attrs.get("Subregion", ""))))
+        county = _valid_county_for_church(church, attrs.get("Subregion", ""))
+        points.append((float(loc["y"]), float(loc["x"]), county))
     return _pick(points)
 
 
