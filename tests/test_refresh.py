@@ -1656,6 +1656,21 @@ class MultiStateCliTests(unittest.TestCase):
         self.assertEqual(resolved[0]["lat"], 39.8017)
         self.assertEqual(resolved[0]["lng"], -89.6436)
 
+    def test_parse_locator_church_email_without_colon(self):
+        rows = [
+            ("Grace Church of God", "Grace Church of God"),
+            ("123 Main St", None),
+            ("Tampa, FL 33602", None),
+            ("Church Email", None),
+            ("Phone: 813-555-0100", None),
+        ]
+        church, next_index = refresh._parse_block("Grace Church of God", rows, 1)
+        self.assertEqual(next_index, len(rows))
+        self.assertIsNotNone(church)
+        self.assertEqual(church["email"], "")
+        self.assertEqual(church["address1"], "123 Main St")
+        self.assertEqual(church["phone"], "813-555-0100")
+
 
 if __name__ == "__main__":
     unittest.main()
