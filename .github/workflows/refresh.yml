@@ -133,6 +133,11 @@ jobs:
           fi
           rm -f held-states-body.md
 
+      - name: Verify refreshed church data
+        id: test
+        if: steps.gate.outputs.proceed == 'true'
+        run: python -m unittest discover -s tests -v
+
       - name: Commit to main when the data changed
         id: commit
         if: steps.gate.outputs.proceed == 'true'
@@ -154,6 +159,7 @@ jobs:
            steps.checkout.outcome == 'failure' ||
            steps.setup.outcome == 'failure' ||
            steps.refresh.outcome == 'failure' ||
+           steps.test.outcome == 'failure' ||
            steps.commit.outcome == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
