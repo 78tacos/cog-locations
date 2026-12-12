@@ -289,7 +289,9 @@ def _parse_block(
         elif lower.startswith("church web site:"):
             website = _blank_none(text.split(":", 1)[1])
         elif lower.startswith("church email"):
-            email = _blank_none(text.split(":", 1)[1])
+            _, sep, value = text.partition(":")
+            if sep:
+                email = _blank_none(value)
         else:
             city_match = _CITY_RE.match(text)
             if city_match and not saw_city:
