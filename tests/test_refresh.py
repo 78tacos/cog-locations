@@ -772,23 +772,23 @@ class FallbackGeocodeTests(unittest.TestCase):
 
     def test_ordinal_and_route_use_the_zip_center_not_a_streetint_hit(self):
         cases = [
-            _church(address1="1st Street", city="Sweetwater", state="TX", zip="79556"),
-            _church(address1="US 62", city="Princeton", state="KY", zip="42445"),
-            _church(address1="4th and Pine Street", city="Sweetwater", state="TX", zip="79556"),
-            _church(address1="80 and Elm Street", city="LaBelle", state="FL", zip="33975"),
-            _church(address1="4 & Pine", city="Sweetwater", state="TX", zip="79556"),
+            (_church(address1="1st Street", city="Sweetwater", state="TX", zip="79556"), 32.4708, -100.4057, 32.4600, -100.3900, "Nolan"),
+            (_church(address1="US 62", city="Princeton", state="KY", zip="42445"), 37.1092, -87.8819, 37.1000, -87.8700, "Caldwell"),
+            (_church(address1="4th and Pine Street", city="Sweetwater", state="TX", zip="79556"), 32.4708, -100.4057, 32.4600, -100.3900, "Nolan"),
+            (_church(address1="80 and Elm Street", city="LaBelle", state="FL", zip="33975"), 26.7617, -81.4384, 26.7500, -81.4200, "Hendry"),
+            (_church(address1="4 & Pine", city="Sweetwater", state="TX", zip="79556"), 32.4708, -100.4057, 32.4600, -100.3900, "Nolan"),
         ]
-        for church in cases:
-            old = refresh.make_record(church, 32.4708, -100.4057, False, "Nolan")
-            hits = {refresh.address_key(church): (32.4708, -100.4057, "Nolan", False)}
-            centroids = {church["zip"]: (32.4600, -100.3900)}
+        for church, lat, lng, clat, clng, county in cases:
+            old = refresh.make_record(church, lat, lng, False, county)
+            hits = {refresh.address_key(church): (lat, lng, county, False)}
+            centroids = {church["zip"]: (clat, clng)}
             [record] = refresh.resolve_locations([church], [old], hits, centroids)
             self.assertTrue(record["approx"], church["address1"])
-            self.assertEqual((record["lat"], record["lng"]), (32.4600, -100.3900), church["address1"])
+            self.assertEqual((record["lat"], record["lng"]), (clat, clng), church["address1"])
             self.assertEqual(record["county"], "")
             [kept] = refresh.resolve_locations([church], [old], hits, {})
             self.assertFalse(kept["approx"], church["address1"])
-            self.assertEqual(kept["lat"], 32.4708)
+            self.assertEqual(kept["lat"], lat)
 
     def test_glued_house_number_keeps_the_street_hit(self):
         church = _church(address1="1501Trent Boulevard", city="Lexington", state="KY", zip="40515")
@@ -1618,6 +1618,43 @@ class MultiStateCliTests(unittest.TestCase):
         finally:
             refresh.fetch_churches = original
         self.assertEqual(sleeps, [])
+
+    def test_resolve_locations_drops_out_of_state_saved_pin_and_centroid(self):
+        church = _church(
+            name="IDD Evangelio Completo Canton",
+            address1="3301 Harmont Ave NE",
+            city="Canton",
+            state="IL",
+            zip="44709",
+        )
+        bad_saved = refresh.make_record(church, 40.8229, -81.3826, False, "")
+        self.assertFalse(refresh.saved_pin_valid(bad_saved))
+
+        resolved = refresh.resolve_locations(
+            [church],
+            [bad_saved],
+            {},
+            {"44709": (40.85, -81.37)},
+        )
+        self.assertEqual(len(resolved), 1)
+        self.assertIsNone(resolved[0]["lat"])
+        self.assertIsNone(resolved[0]["lng"])
+        self.assertFalse(resolved[0]["approx"])
+
+    def test_resolve_locations_keeps_valid_in_state_saved_pin(self):
+        church = _church(
+            name="Springfield Church",
+            address1="100 Main St",
+            city="Springfield",
+            state="IL",
+            zip="62701",
+        )
+        good_saved = refresh.make_record(church, 39.8017, -89.6436, False, "Sangamon")
+        self.assertTrue(refresh.saved_pin_valid(good_saved))
+
+        resolved = refresh.resolve_locations([church], [good_saved], {}, {})
+        self.assertEqual(resolved[0]["lat"], 39.8017)
+        self.assertEqual(resolved[0]["lng"], -89.6436)
 
 
 if __name__ == "__main__":

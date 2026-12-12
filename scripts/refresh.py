@@ -597,6 +597,83 @@ def _valid_county_for_church(church: dict, raw_county: str) -> str:
     return ""
 
 
+# south, north, west, east — padded past state lines to match test_southeast.BOXES.
+STATE_BOUNDS: dict[str, tuple[float, float, float, float]] = {
+    "FL": (24.3, 31.2, -87.9, -79.7),
+    "GA": (30.2, 35.2, -85.9, -80.5),
+    "AL": (30.0, 35.2, -88.7, -84.7),
+    "SC": (31.9, 35.4, -83.6, -78.4),
+    "NC": (33.6, 36.8, -84.5, -75.3),
+    "TN": (34.8, 36.8, -90.5, -81.5),
+    "MS": (30.0, 35.2, -91.9, -87.9),
+    "LA": (28.5, 33.4, -94.5, -88.4),
+    "AR": (32.6, 36.9, -95.0, -89.2),
+    "OK": (33.2, 37.4, -103.4, -94.0),
+    "TX": (25.4, 37.0, -107.2, -93.0),
+    "VA": (36.2, 39.8, -84.1, -74.9),
+    "WV": (36.9, 40.9, -83.0, -77.4),
+    "KY": (36.2, 39.4, -89.9, -81.6),
+    "OH": (38.2, 42.2, -85.1, -80.3),
+    "IN": (37.5, 42.0, -88.4, -84.6),
+    "IL": (36.8, 42.7, -91.8, -86.8),
+    "MI": (41.5, 48.5, -90.7, -82.2),
+    "WI": (42.4, 47.2, -93.0, -86.7),
+    "MN": (43.4, 49.5, -97.3, -89.4),
+    "IA": (40.3, 43.6, -96.7, -90.0),
+    "MO": (35.9, 40.7, -95.9, -89.0),
+    "PA": (39.6, 42.4, -80.7, -74.5),
+    "MD": (37.8, 39.9, -79.6, -74.9),
+    "DE": (38.3, 40.0, -75.9, -74.8),
+    "NJ": (38.8, 41.5, -75.7, -73.7),
+    "NY": (40.3, 45.2, -79.9, -71.7),
+    "CT": (40.8, 42.2, -73.9, -71.6),
+    "RI": (41.0, 42.2, -72.0, -71.0),
+    "MA": (41.1, 43.0, -73.6, -69.8),
+    "VT": (42.6, 45.2, -73.6, -71.3),
+    "NH": (42.6, 45.4, -72.7, -70.5),
+    "ME": (42.8, 47.6, -71.2, -66.8),
+    "ND": (45.8, 49.1, -104.2, -96.4),
+    "SD": (42.3, 46.1, -104.2, -96.3),
+    "NE": (39.8, 43.2, -104.2, -95.1),
+    "KS": (36.8, 40.2, -102.2, -94.4),
+    "MT": (44.2, 49.1, -116.2, -103.9),
+    "WY": (40.8, 45.2, -111.2, -103.9),
+    "CO": (36.8, 41.2, -109.2, -101.9),
+    "ID": (41.8, 49.1, -117.4, -110.9),
+    "UT": (36.8, 42.2, -114.2, -108.9),
+    "AZ": (31.2, 37.2, -115.0, -108.9),
+    "NM": (31.2, 37.2, -109.2, -102.9),
+    "NV": (34.8, 42.2, -120.2, -113.9),
+    "CA": (32.3, 42.2, -124.6, -114.0),
+    "OR": (41.8, 46.4, -124.7, -116.3),
+    "WA": (45.4, 49.1, -124.9, -116.8),
+    "AK": (51.0, 71.6, -180.0, -129.7),
+    "HI": (18.7, 22.4, -160.4, -154.6),
+    "DC": (38.7, 39.1, -77.2, -76.8),
+}
+
+
+def in_state_bounds(state: str, lat: float, lng: float) -> bool:
+    """True when (lat, lng) lies inside the state's padded bounding box."""
+    box = STATE_BOUNDS.get((state or "").strip().upper())
+    if box is None:
+        return True
+    south, north, west, east = box
+    return south <= lat <= north and west <= lng <= east
+
+
+def saved_pin_valid(church: dict) -> bool:
+    """True when a saved record has a pin inside its own state and a valid county."""
+    if not has_pin(church):
+        return False
+    if not in_state_bounds(church.get("state", ""), church["lat"], church["lng"]):
+        return False
+    county = (church.get("county") or "").strip()
+    if county and not _valid_county_for_church(church, county):
+        return False
+    return True
+
+
 def _same_place(church: dict, zip_code: str, city: str, state: str | None = None) -> bool:
     if state is not None and not _same_state(church, state):
         return False
@@ -803,7 +880,7 @@ def resolve_locations(
     """
     cache: dict[tuple[str, str, str, str, str], dict] = {}
     for old in existing:
-        if has_pin(old):
+        if saved_pin_valid(old):
             cache.setdefault(address_key(old), old)
     resolved: list[dict] = []
     for church in churches:
@@ -814,7 +891,10 @@ def resolve_locations(
         # the saved pin.
         numbered = has_house_number(church)
         old = cache.get(key)
-        if old is not None and not numbered and church.get("zip") in centroids:
+        center = centroids.get(church["zip"])
+        if center is not None and not in_state_bounds(church.get("state", ""), center[0], center[1]):
+            center = None
+        if old is not None and not numbered and center is not None:
             old = None
         if old is not None and numbered and old.get("approx") and key in census_by_key:
             old = None
@@ -833,9 +913,9 @@ def resolve_locations(
         if hit is not None:
             lat, lng, county = hit[:3]
             approx = bool(hit[3]) if len(hit) > 3 else False
-            resolved.append(make_record(church, lat, lng, approx, county))
-            continue
-        center = centroids.get(church["zip"])
+            if in_state_bounds(church.get("state", ""), lat, lng):
+                resolved.append(make_record(church, lat, lng, approx, county))
+                continue
         if center is None:
             # Still listed in the directory, just without a map pin.
             resolved.append(make_record(church, None, None, False, ""))
@@ -1523,7 +1603,7 @@ def main(argv: list[str] | None = None) -> None:
     cached = {
         address_key(church)
         for church in existing
-        if has_pin(church) and not church.get("approx") and has_house_number(church)
+        if saved_pin_valid(church) and not church.get("approx") and has_house_number(church)
     }
     needs_geocode = [
         church
